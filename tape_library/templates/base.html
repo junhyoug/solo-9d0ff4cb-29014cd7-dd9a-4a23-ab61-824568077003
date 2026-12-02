@@ -13,8 +13,20 @@
       <a href="{{ url_for('index') }}">目录与段</a>
       <a href="{{ url_for('demo_page') }}">演示步骤</a>
     </nav>
-    <span class="tag">本地 flask · 只追加磁盘段</span>
+    {% if emergency and emergency.active %}
+      <span class="tag emergency-tag">应急只读</span>
+    {% else %}
+      <span class="tag">本地 flask · 只追加磁盘段</span>
+    {% endif %}
   </header>
+
+  {% if emergency and emergency.active %}
+    <div class="emergency-bar" role="alert">
+      <strong>应急只读模式</strong>
+      <span>检测到 {{ emergency.missing_count }} 个段文件缺失，服务只接受查带操作；登记、归并、盘点与重置均已停用。</span>
+      <a href="{{ url_for('index') }}#missing-segments">查看缺失段与恢复步骤</a>
+    </div>
+  {% endif %}
 
   {% with messages = get_flashed_messages(with_categories=true) %}
     {% if messages %}
@@ -32,7 +44,7 @@
 
   <footer class="foot">
     <p>演示数据与真实目录分开存放：所有登记先写入追加段，归并只在写盘成功后替换清单。</p>
-    {% if demo_mode %}
+    {% if demo_mode and not (emergency and emergency.active) %}
       <form method="post" action="{{ url_for('api_demo_reset') }}" onsubmit="return confirm('重置演示数据会清空本次操作，确定继续？')">
         <button class="link danger" type="submit">重置演示数据</button>
       </form>

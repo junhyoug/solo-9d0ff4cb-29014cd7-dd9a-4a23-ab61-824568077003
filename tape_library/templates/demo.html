@@ -35,7 +35,64 @@
       <h3>盘点结束再回收</h3>
       <p>盘点中归并过的旧段因仍被快照引用而保留；结束盘点后点击“回收快照旧段”，旧段才会被删除。</p>
     </li>
+    <li>
+      <h3>换盘缺段 → 应急只读与置信度查带</h3>
+      <p>
+        目录清单 <code>state.json</code> 与写入段还在、三个封存段文件被换盘带走时，重启服务会自动进入
+        <strong>应急只读</strong>：首页顶部列出缺失段及各自是否留有判断依据，所有登记接口返回 409。
+        从查带页分别查询：
+        <a href="{{ url_for('tape_page', barcode='TAPE-0008') }}">TAPE-0008</a>
+        （现存写入段有退役记录 → <strong>已确认退役</strong>）、
+        <a href="{{ url_for('tape_page', barcode='TAPE-0002') }}">TAPE-0002</a>
+        （缺失段依据可排除退役与更晚库位 → <strong>已确认在架 A-04-03</strong>）、
+        <a href="{{ url_for('tape_page', barcode='TAPE-9999') }}">TAPE-9999</a>
+        （完整依据证明全无 → <strong>已确认未登记</strong>）、
+        <a href="{{ url_for('tape_page', barcode='TAPE-0013') }}">TAPE-0013</a>
+        （退役记录只在缺失段正文里、依据仅留 seq 索引 → <strong>待确认</strong>）。
+      </p>
+      <p class="hint">判断依据在封存 / 归并时写入清单（条码 → 段内最大 seq），段正文不另存副本；若缺失段没有依据，除现存段可确认退役的条码外全部待确认。</p>
+    </li>
+    <li>
+      <h3>放回原段并重启 → 恢复登记</h3>
+      <p>把备份的原封存段拷回 <code>/data/segments/</code>，<code>docker compose restart</code> 后红色应急横幅消失；再查 <code>TAPE-0002</code> 恢复正常解析，对 <code>TAPE-0006</code> 登记新库位成功。</p>
+    </li>
   </ol>
+</section>
+
+<section class="card">
+  <h2>换盘应急演练（Docker Compose）</h2>
+  <p class="hint">先正常起栈并访问一次首页，让新代码在启动对账时为现存段补齐判断依据；然后备份原段、删除封存段模拟换盘。</p>
+<pre># 1) 启动并初始化（新代码启动对账时会为在盘段补齐判断依据）
+docker compose up --build -d
+curl -s http://localhost:5000/api/summary | python3 -m json.tool | head -20
+
+# 2) 把原段备份到宿主机
+mkdir -p ./seg-backup && docker cp tape-library:/data/segments/. ./seg-backup/
+
+# 3) 模拟换盘：只保留清单中的写入段文件，删除全部封存段
+docker compose exec -T tape-library python -c "import json,os; s=json.load(open('/data/state.json',encoding='utf-8')); [os.remove(os.path.join('/data/segments',x['file'])) or print('removed',x['file']) for x in s['segments'] if x['status']!='active']"
+
+# 4) 重启 → 自动进入应急只读
+docker compose restart
+curl -s http://localhost:5000/api/emergency | python3 -m json.tool
+
+# 5) 缺段查询：可确认 / 只能待确认
+curl -s http://localhost:5000/api/tapes/TAPE-0008 | python3 -m json.tool   # confirmed_retired
+curl -s http://localhost:5000/api/tapes/TAPE-0002 | python3 -m json.tool   # confirmed_location A-04-03
+curl -s http://localhost:5000/api/tapes/TAPE-9999 | python3 -m json.tool    # confirmed_unregistered
+curl -s http://localhost:5000/api/tapes/TAPE-0013 | python3 -m json.tool    # pending
+curl -s -X POST http://localhost:5000/api/tapes/place \
+  -H 'Content-Type: application/json' \
+  -d '{"barcode":"TAPE-0006","shelf":"E-02-01"}'                          # 409 emergency_read_only
+
+# 6) 放回原段并重启，恢复登记
+docker cp ./seg-backup/. tape-library:/data/segments/
+docker compose restart
+curl -s http://localhost:5000/api/emergency | python3 -m json.tool        # active=false
+curl -s -X POST http://localhost:5000/api/tapes/place \
+  -H 'Content-Type: application/json' \
+  -d '{"barcode":"TAPE-0006","shelf":"E-02-01"}'                          # ok=true</pre>
+  <p class="hint">没有 Docker 的环境可用等价脚本跑完整轮演练：<code>PYTHONPATH=/tmp/deps python3 scripts/simulate_emergency_drill.py</code>（脚本会自建临时数据目录、起停本地服务并自动断言上述结论）。</p>
 </section>
 
 <section class="card">

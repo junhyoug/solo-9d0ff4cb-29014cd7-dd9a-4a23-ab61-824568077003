@@ -2,6 +2,59 @@
 {% block title %}磁带库盘点台{% endblock %}
 {% block content %}
 
+{% if emergency and emergency.active %}
+<section class="card emergency-card" id="missing-segments">
+  <div class="card-head">
+    <h2>应急只读 · 缺失段清单</h2>
+    <span class="pill emergency-mode">EMERGENCY READ-ONLY</span>
+  </div>
+  <p class="hint">{{ emergency.reason }}</p>
+  <p class="hint">
+    判断依据随<strong>封存</strong>与<strong>归并</strong>结果一起写入 <code>state.json</code>
+    （每个条码在段内的最大库位 / 退役 seq 索引），<strong>段正文不另存副本</strong>。
+    缺失段若没有留下判断依据，除现存段可确认退役的条码外，查询结果一律标为“待确认”。
+  </p>
+  <table class="segments missing-table">
+    <thead>
+      <tr><th>段 ID</th><th>段文件</th><th>清单状态</th><th>条目数</th><th>封存时间</th><th>判断依据</th></tr>
+    </thead>
+    <tbody>
+      {% for m in emergency.missing_segments %}
+        <tr class="missing-row">
+          <td><code>{{ m.id }}</code></td>
+          <td><code class="break-all">{{ m.file }}</code> <span class="pill file-missing">文件缺失</span></td>
+          <td>{% if m.status == 'active' %}<span class="pill active">写入段</span>{% else %}<span class="pill sealed">已封存</span>{% endif %}</td>
+          <td>{{ m.entry_count }}</td>
+          <td>{{ m.sealed_at or '—' }}</td>
+          <td>
+            {% if m.has_basis %}
+              <span class="pill basis-ok">有依据 · {{ m.basis_barcode_count }} 个条码</span>
+            {% else %}
+              <span class="pill basis-none">无依据</span>
+            {% endif %}
+          </td>
+        </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+
+  <div class="drill-links">
+    <span class="hint">缺段演练快捷查带：</span>
+    <a class="drill-link" href="{{ url_for('tape_page', barcode='TAPE-0008') }}">TAPE-0008 · 现存退役→确认退役</a>
+    <a class="drill-link" href="{{ url_for('tape_page', barcode='TAPE-0002') }}">TAPE-0002 · 依据排除→确认库位</a>
+    <a class="drill-link" href="{{ url_for('tape_page', barcode='TAPE-9999') }}">TAPE-9999 · 依据证明全无→确认未登记</a>
+    <a class="drill-link" href="{{ url_for('tape_page', barcode='TAPE-0013') }}">TAPE-0013 · 仅缺失段有退役依据→待确认</a>
+    <a class="drill-link" href="{{ url_for('tape_page', barcode='TAPE-0001') }}">TAPE-0001 · 缺失段含登记→待确认</a>
+  </div>
+
+  <p class="hint recovery-hint">
+    恢复：把缺失的原段文件放回数据目录的 <code>segments/</code>
+    （Docker Compose 部署即 named volume <code>tape-data</code> 内的 <code>/data/segments</code>），
+    然后 <code>docker compose restart</code>（或重启容器 / 进程）。顶部红色横幅消失后，即恢复正常查带与登记。
+  </p>
+</section>
+{% endif %}
+
 <section class="grid two">
   <div class="card">
     <h2>按条码查货架</h2>
@@ -11,11 +64,86 @@
     </form>
     <p class="hint">查询只读，不会改动目录。支持直接访问 <code>/tapes/&lt;条码&gt;</code>。</p>
 
+    {% if query_error %}
+      <div class="notice warn">{{ query_error }}</div>
+    {% endif %}
+
     {% if tape_not_found %}
       <div class="notice warn">目录中没有条码 <strong>{{ barcode }}</strong> 的任何记录。</div>
     {% endif %}
 
-    {% if tape %}
+    {% if tape and tape.mode == 'emergency' %}
+      <div class="tape-card emergency-verdict verdict-{{ tape.verdict }}">
+        <p class="barcode">{{ tape.barcode }}</p>
+        <p class="verdict-line">
+          <span class="pill verdict-pill {{ tape.confidence }}">{{ tape.verdict_label }}</span>
+          <span class="pill emergency-mode">应急只读</span>
+        </p>
+
+        {% if tape.verdict == 'confirmed_retired' %}
+          <p>
+            <span class="pill retired">已退役</span>
+            退役时间 {{ tape.ts }} · {{ tape.retire.operator if tape.retire and tape.retire.operator else '值班员' }}
+            {% if tape.retire and tape.retire.note %} · 备注：{{ tape.retire.note }}{% endif %}
+          </p>
+          <p class="hint">
+            依据：现存段 <code>{{ tape.source_segment.segment_file if tape.source_segment else '?' }}</code>
+            中可读得的退役记录（seq {{ tape.seq }}）。退役是终态，缺失段不能推翻。
+          </p>
+        {% elif tape.verdict == 'confirmed_location' %}
+          <p><span class="pill placed">在架</span> 货架 <strong class="shelf">{{ tape.shelf }}</strong></p>
+          <p class="hint">
+            最后变动 {{ tape.ts }}（seq {{ tape.seq }}），来源现存段
+            <code>{{ tape.source_segment.segment_file if tape.source_segment else '?' }}</code>；
+            已用缺失段依据排除退役与更晚库位。
+          </p>
+        {% elif tape.verdict == 'confirmed_unregistered' %}
+          <p><span class="pill sealed">未登记</span> 现存段与全部缺失段依据均无该条码。</p>
+          <p class="hint">该结论由完整的段级判断依据共同证明，不依赖段正文副本。</p>
+        {% else %}
+          <p><span class="pill pending">待确认</span> 证据不足，暂不能给出确定的库位或退役状态。</p>
+          {% if tape.surviving_shelf %}
+            <p class="hint">
+              现存段中最新库位记录为 <strong class="shelf">{{ tape.surviving_shelf }}</strong>（seq {{ tape.seq }}），
+              但无法排除缺失段中存在退役记录或更晚库位登记。
+            </p>
+          {% endif %}
+        {% endif %}
+
+        <h3>判断依据与裁决理由</h3>
+        <ul class="basis-list">
+          {% for why in tape.reasons %}<li>{{ why }}</li>{% endfor %}
+        </ul>
+
+        {% if tape.clues %}
+          <h3>缺失段依据线索（段正文缺失，未另存副本）</h3>
+          <ul class="basis-list clues">
+            {% for clue in tape.clues %}<li>{{ clue }}</li>{% endfor %}
+          </ul>
+        {% endif %}
+
+        <h3>现存段中的相关记录</h3>
+        {% if tape.history %}
+          <ul class="history">
+            {% for e in tape.history %}
+              <li>
+                <span class="seq">#{{ e.seq }}</span>
+                {% if e.type == 'location' %}<span class="pill placed">移架</span> {{ e.shelf }}
+                {% elif e.type == 'retire' %}<span class="pill retired">退役</span>{{ e.note or '退役' }}
+                {% else %}<span class="pill">{{ e.type }}</span>{% endif %}
+                <span class="meta">{{ e.ts }} · {{ e.operator or '值班员' }} · {{ e.segment_file }}</span>
+              </li>
+            {% endfor %}
+          </ul>
+        {% else %}
+          <p class="hint">现存段中没有该条码的任何记录。</p>
+        {% endif %}
+
+        <div class="notice warn">
+          应急只读期间不提供移架 / 退役登记。{{ tape.next_action }}
+        </div>
+      </div>
+    {% elif tape %}
       <div class="tape-card">
         <p class="barcode">{{ tape.barcode }}</p>
         {% if tape.status == 'retired' %}
@@ -68,7 +196,9 @@
     <h2>目录概况</h2>
     <div class="stats">
       <div><label>段</label><strong>{{ summary.segment_count }}</strong></div>
-      <div><label>记录</label><strong>{{ summary.record_count }}</strong></div>
+      <div><label>在盘段</label><strong>{{ summary.present_segment_count }}</strong></div>
+      <div><label>缺失段</label><strong class="{{ 'danger-num' if summary.missing_segment_count else '' }}">{{ summary.missing_segment_count }}</strong></div>
+      <div><label>记录（现存段）</label><strong>{{ summary.record_count }}</strong></div>
       <div><label>在架条码</label><strong>{{ summary.placed_count }}</strong></div>
       <div><label>退役条码</label><strong>{{ summary.retired_count }}</strong></div>
       <div><label>进行中盘点</label><strong>{{ summary.open_inventory_count }}</strong></div>
@@ -80,34 +210,50 @@
       </div>
     {% endif %}
     <p class="hint">登记按顺序写入当前写入段（只追加）；查带总是按整个目录解析，退役为终态。</p>
+    {% if emergency and emergency.active %}
+      <div class="notice warn">应急只读：概况中的计数只来自由磁盘上仍可读的段；缺失段的条目数以清单记录为准。</div>
+    {% endif %}
   </div>
 </section>
 
 <section class="card">
   <div class="card-head">
     <h2>磁盘段与归并</h2>
-    <form method="post" action="{{ url_for('api_seal') }}" class="row" id="seal-form">
-      <button type="submit" class="secondary">封存当前写入段</button>
-    </form>
+    {% if emergency and emergency.active %}
+      <span class="hint">应急只读：封存操作已停用。</span>
+      <button type="button" class="secondary" disabled>封存当前写入段（应急停用）</button>
+    {% else %}
+      <form method="post" action="{{ url_for('api_seal') }}" class="row" id="seal-form">
+        <button type="submit" class="secondary">封存当前写入段</button>
+      </form>
+    {% endif %}
   </div>
   <p class="hint">归并只能选择相邻两段。归并会删除段内被较新记录覆盖的条目；退役磁带的最早一条退役记录保留，任何旧库位都不会复活。</p>
 
   <table class="segments">
     <thead>
-      <tr><th>#</th><th>段 ID</th><th>状态</th><th>条目</th><th>创建</th><th>封存</th><th>盘点保护</th></tr>
+      <tr><th>#</th><th>段 ID</th><th>状态</th><th>文件</th><th>条目</th><th>创建</th><th>封存</th><th>判断依据</th><th>盘点保护</th></tr>
     </thead>
     <tbody>
       {% for seg in segments %}
-        <tr class="{{ 'active-row' if seg.status == 'active' else '' }}">
+        <tr class="{{ 'active-row' if seg.status == 'active' else '' }} {{ 'missing-row' if not seg.file_present else '' }}">
           <td>{{ loop.index }}</td>
           <td><code>{{ seg.id }}</code></td>
           <td>
             {% if seg.status == 'active' %}<span class="pill active">写入段</span>
             {% else %}<span class="pill sealed">已封存</span>{% endif %}
           </td>
+          <td>
+            {% if seg.file_present %}<span class="pill basis-ok">在盘</span>
+            {% else %}<span class="pill file-missing">缺失</span>{% endif %}
+          </td>
           <td>{{ seg.entry_count }}</td>
           <td>{{ seg.created_at }}</td>
           <td>{{ seg.sealed_at or '—' }}</td>
+          <td>
+            {% if seg.basis_present %}<span class="pill basis-ok">{{ seg.basis_barcode_count }} 条码</span>
+            {% else %}<span class="pill pending">无</span>{% endif %}
+          </td>
           <td>
             {% if seg.is_protected %}
               {% for inv in seg.protected_by %}<span class="pill protected" title="盘点快照仍引用">{{ inv }}</span>{% endfor %}
@@ -124,7 +270,9 @@
       {% for pair in pairs %}
         <div class="pair {{ 'eligible' if pair.eligible else 'blocked' }}">
           <span class="pair-ids"><code>{{ pair.left }}</code> + <code>{{ pair.right }}</code></span>
-          {% if pair.eligible %}
+          {% if emergency and emergency.active %}
+            <span class="hint">应急只读：归并已停用</span>
+          {% elif pair.eligible %}
             <button class="merge-btn" data-left="{{ pair.left }}" data-right="{{ pair.right }}">归并这两段</button>
             <button class="merge-btn secondary" data-left="{{ pair.left }}" data-right="{{ pair.right }}" data-simulate="1">演示写盘失败</button>
           {% else %}
@@ -141,10 +289,15 @@
 <section class="card">
   <div class="card-head">
     <h2>盘点</h2>
-    <form class="row" id="inventory-start-form">
-      <input name="operator" value="值班员" maxlength="80" placeholder="值班员">
-      <button type="submit">开始盘点</button>
-    </form>
+    {% if emergency and emergency.active %}
+      <span class="hint">应急只读：不能开始新盘点或登记扫描。</span>
+      <button type="button" class="secondary" disabled>开始盘点（应急停用）</button>
+    {% else %}
+      <form class="row" id="inventory-start-form">
+        <input name="operator" value="值班员" maxlength="80" placeholder="值班员">
+        <button type="submit">开始盘点</button>
+      </form>
+    {% endif %}
   </div>
   <p class="hint">开始盘点只记录当时的段引用与序号（seq 栅栏），不复制目录条目；盘点期间仍可正常查带、移架、退役和归并。</p>
 

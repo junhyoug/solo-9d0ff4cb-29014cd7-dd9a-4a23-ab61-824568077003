@@ -169,3 +169,112 @@ pre { background: #f4f0e6; padding: 0.8rem; border-radius: 8px; overflow: auto; 
 }
 .toast.bad { background: var(--warn); }
 .toast[hidden] { display: none; }
+
+/* ------------------------------------------------------------------ 应急只读 / 缺段裁决 */
+.emergency-bar {
+  display: flex;
+  align-items: center;
+  gap: 0.8rem;
+  flex-wrap: wrap;
+  padding: 0.55rem 1.4rem;
+  background: var(--warn);
+  color: #fff;
+  font-size: 0.9rem;
+}
+.emergency-bar strong { letter-spacing: 0.06em; }
+.emergency-bar a { color: #fff; font-weight: 700; text-decoration: underline; }
+.topbar .emergency-tag {
+  font-size: 0.78rem;
+  color: #fff;
+  background: var(--warn);
+  border-radius: 999px;
+  padding: 0.12rem 0.6rem;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+}
+
+.emergency-card {
+  border-color: #d9a79c;
+  background: #fdf6f3;
+  border-left: 5px solid var(--warn);
+}
+.emergency-card h2 { color: var(--warn); }
+.missing-table { margin-top: 0.4rem; }
+tr.missing-row { background: var(--warn-soft); }
+tr.missing-row td { border-bottom-color: #eccdc4; }
+code.break-all { word-break: break-all; }
+
+.pill.file-missing { background: var(--warn); color: #fff; }
+.pill.basis-ok { background: var(--accent-soft); color: var(--accent); }
+.pill.basis-none { background: #ece7dc; color: var(--muted); }
+.pill.emergency-mode {
+  background: var(--warn-soft);
+  color: var(--warn);
+  border: 1px solid #e3b8ad;
+  letter-spacing: 0.08em;
+  font-size: 0.72rem;
+  font-weight: 700;
+}
+.pill.verdict-pill { font-size: 0.85rem; padding: 0.12rem 0.7rem; font-weight: 700; }
+.pill.verdict-pill.confirmed { background: var(--accent); color: #fff; }
+.pill.verdict-pill.pending { background: #8a6100; color: #fff; }
+
+.danger-num { color: var(--warn); }
+.drill-links {
+  display: flex;
+  gap: 0.5rem;
+  align-items: center;
+  flex-wrap: wrap;
+  margin: 0.8rem 0 0.4rem;
+  padding: 0.6rem 0.7rem;
+  background: #fff;
+  border: 1px dashed #d9a79c;
+  border-radius: 8px;
+}
+.drill-link {
+  display: inline-block;
+  padding: 0.3rem 0.65rem;
+  border: 1px solid var(--accent);
+  border-radius: 999px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 0.82rem;
+  text-decoration: none;
+  font-variant-numeric: tabular-nums;
+}
+.drill-link:hover { filter: brightness(0.97); }
+.recovery-hint { margin-top: 0.7rem; }
+
+.tape-card.emergency-verdict {
+  border: 1px solid var(--line);
+  border-left-width: 5px;
+  border-radius: 10px;
+  padding: 0.9rem 1rem;
+  background: #fffdf8;
+  margin-top: 0.6rem;
+}
+.tape-card.verdict-confirmed_retired,
+.tape-card.verdict-confirmed_location,
+.tape-card.verdict-confirmed_unregistered { border-left-color: var(--accent); }
+.tape-card.verdict-pending { border-left-color: #8a6100; background: #fdf9ec; }
+.verdict-line { display: flex; gap: 0.5rem; align-items: center; flex-wrap: wrap; margin: 0.1rem 0 0.5rem; }
+
+.basis-list {
+  list-style: none;
+  margin: 0.3rem 0 0.6rem;
+  padding: 0;
+}
+.basis-list li {
+  position: relative;
+  padding: 0.35rem 0 0.35rem 1.1rem;
+  border-bottom: 1px solid #f0ece2;
+  font-size: 0.88rem;
+}
+.basis-list li::before {
+  content: "▸";
+  position: absolute;
+  left: 0.1rem;
+  color: var(--accent);
+}
+.basis-list.clues li::before { content: "?"; color: #8a6100; }
+.basis-list.clues li { color: #6b5310; }

@@ -8,7 +8,7 @@ from pathlib import Path
 
 from flask import Flask, jsonify, render_template, request, url_for
 
-from .core import MergeWriteError, TapeError, TapeLibrary
+from .core import EmergencyReadOnlyError, MergeWriteError, TapeError, TapeLibrary
 from .seed import seed_demo_data
 
 DATA_DIR = Path(os.environ.get("TAPE_DATA_DIR", Path(__file__).resolve().parent.parent / "data"))
@@ -51,7 +51,16 @@ def create_app(data_dir: str | os.PathLike[str] | None = None) -> Flask:
 
     @app.context_processor
     def inject_globals():
-        return {"demo_mode": app.config["DEMO_MODE"]}
+        # 只读取已初始化的库状态用于全局应急横幅，不在渲染期间触发建库/播种。
+        emergency = None
+        with state_lock:
+            library = state["library"]
+        if library is not None:
+            try:
+                emergency = library.emergency_view()
+            except Exception:  # noqa: BLE001 - 横幅不应拖垮页面
+                emergency = None
+        return {"demo_mode": app.config["DEMO_MODE"], "emergency": emergency}
 
     # ------------------------------------------------------------------ 页面
     @app.get("/")
@@ -61,20 +70,30 @@ def create_app(data_dir: str | os.PathLike[str] | None = None) -> Flask:
         segments = library.list_segments()
         pairs = library.adjacent_pairs()
         inventories = library.list_inventories()
+        barcode = request.args.get("barcode", "").strip()
+        tape = None
+        query_error = ""
+        if barcode:
+            try:
+                tape = library.lookup_tape(barcode)
+            except TapeError as exc:
+                query_error = str(exc)
         return render_template(
             "index.html",
             summary=summary,
             segments=segments,
             pairs=pairs,
             inventories=inventories,
-            barcode=request.args.get("barcode", ""),
-            tape=None,
+            barcode=barcode,
+            tape=tape,
+            tape_not_found=(barcode and tape is None and not query_error),
+            query_error=query_error,
         )
 
     @app.get("/tapes/<barcode>")
     def tape_page(barcode: str):
         library = get_library()
-        tape = library.get_tape(barcode)
+        tape = library.lookup_tape(barcode)
         summary = library.summary()
         segments = library.list_segments()
         pairs = library.adjacent_pairs()
@@ -88,6 +107,7 @@ def create_app(data_dir: str | os.PathLike[str] | None = None) -> Flask:
             barcode=barcode,
             tape=tape,
             tape_not_found=tape is None,
+            query_error="",
         )
 
     @app.get("/inventories/<inv_id>")
@@ -113,10 +133,18 @@ def create_app(data_dir: str | os.PathLike[str] | None = None) -> Flask:
         library = get_library()
         return jsonify({"ok": True, "summary": library.summary()})
 
+    @app.get("/api/emergency")
+    def api_emergency():
+        library = get_library()
+        return jsonify({"ok": True, "emergency": library.emergency_view()})
+
     @app.get("/api/tapes/<barcode>")
     def api_tape(barcode: str):
         library = get_library()
-        tape = library.get_tape(barcode)
+        try:
+            tape = library.lookup_tape(barcode)
+        except TapeError as exc:
+            return jsonify({"ok": False, "error": str(exc)}), 400
         if tape is None:
             return jsonify({"ok": False, "error": "目录中没有该条码。"}), 404
         return jsonify({"ok": True, "tape": tape})
@@ -128,6 +156,8 @@ def create_app(data_dir: str | os.PathLike[str] | None = None) -> Flask:
         payload = _payload()
         try:
             entry = library.place(payload.get("barcode", ""), payload.get("shelf", ""), payload.get("operator", ""))
+        except EmergencyReadOnlyError as exc:
+            return jsonify({"ok": False, "error": str(exc), "emergency_read_only": True}), 409
         except TapeError as exc:
             return jsonify({"ok": False, "error": str(exc)}), 400
         return jsonify({"ok": True, "entry": entry})
@@ -140,6 +170,8 @@ def create_app(data_dir: str | os.PathLike[str] | None = None) -> Flask:
             entry = library.retire(
                 payload.get("barcode", ""), payload.get("operator", ""), payload.get("note", "")
             )
+        except EmergencyReadOnlyError as exc:
+            return jsonify({"ok": False, "error": str(exc), "emergency_read_only": True}), 409
         except TapeError as exc:
             return jsonify({"ok": False, "error": str(exc)}), 400
         return jsonify({"ok": True, "entry": entry})
@@ -161,6 +193,8 @@ def create_app(data_dir: str | os.PathLike[str] | None = None) -> Flask:
         library = get_library()
         try:
             seg = library.seal_active()
+        except EmergencyReadOnlyError as exc:
+            return jsonify({"ok": False, "error": str(exc), "emergency_read_only": True}), 409
         except TapeError as exc:
             return jsonify({"ok": False, "error": str(exc)}), 400
         return jsonify({"ok": True, "segment": seg})
@@ -175,6 +209,8 @@ def create_app(data_dir: str | os.PathLike[str] | None = None) -> Flask:
         delay = float(payload.get("delay_seconds") or 0)
         try:
             result = library.merge_adjacent(left, right, simulate_failure=simulate, delay_seconds=delay)
+        except EmergencyReadOnlyError as exc:
+            return jsonify({"ok": False, "error": str(exc), "emergency_read_only": True}), 409
         except MergeWriteError as exc:
             return jsonify({"ok": False, "error": str(exc), "merge_failed": True}), 409
         except TapeError as exc:
@@ -188,6 +224,8 @@ def create_app(data_dir: str | os.PathLike[str] | None = None) -> Flask:
         payload = _payload()
         try:
             inv = library.start_inventory(payload.get("operator", ""))
+        except EmergencyReadOnlyError as exc:
+            return jsonify({"ok": False, "error": str(exc), "emergency_read_only": True}), 409
         except TapeError as exc:
             return jsonify({"ok": False, "error": str(exc)}), 400
         return jsonify({"ok": True, "inventory": inv, "url": url_for("inventory_page", inv_id=inv["id"])})
@@ -221,6 +259,8 @@ def create_app(data_dir: str | os.PathLike[str] | None = None) -> Flask:
                 payload.get("operator", ""),
                 payload.get("note", ""),
             )
+        except EmergencyReadOnlyError as exc:
+            return jsonify({"ok": False, "error": str(exc), "emergency_read_only": True}), 409
         except TapeError as exc:
             return jsonify({"ok": False, "error": str(exc)}), 400
         return jsonify({"ok": True, "record": record})
@@ -230,6 +270,8 @@ def create_app(data_dir: str | os.PathLike[str] | None = None) -> Flask:
         library = get_library()
         try:
             result = library.close_inventory(inv_id)
+        except EmergencyReadOnlyError as exc:
+            return jsonify({"ok": False, "error": str(exc), "emergency_read_only": True}), 409
         except TapeError as exc:
             return jsonify({"ok": False, "error": str(exc)}), 400
         return jsonify({"ok": True, **result})
@@ -240,6 +282,8 @@ def create_app(data_dir: str | os.PathLike[str] | None = None) -> Flask:
         try:
             library.get_inventory(inv_id)
             reclaimed = library.collect_garbage()
+        except EmergencyReadOnlyError as exc:
+            return jsonify({"ok": False, "error": str(exc), "emergency_read_only": True}), 409
         except TapeError as exc:
             return jsonify({"ok": False, "error": str(exc)}), 400
         return jsonify({"ok": True, "reclaimed": reclaimed})
@@ -249,8 +293,18 @@ def create_app(data_dir: str | os.PathLike[str] | None = None) -> Flask:
     def api_demo_reset():
         if not app.config["DEMO_MODE"]:
             return jsonify({"ok": False, "error": "演示重置未启用。"}), 403
+        library = get_library()
+        if library.emergency:
+            return jsonify(
+                {"ok": False, "error": "应急只读模式下禁止重置演示数据，请先放回缺失段并重启。",
+                 "emergency_read_only": True}
+            ), 409
         reset_library()
         return jsonify({"ok": True, "redirect": url_for("index")})
+
+    @app.errorhandler(EmergencyReadOnlyError)
+    def handle_emergency_error(exc: EmergencyReadOnlyError):
+        return jsonify({"ok": False, "error": str(exc), "emergency_read_only": True}), 409
 
     @app.errorhandler(TapeError)
     def handle_tape_error(exc: TapeError):

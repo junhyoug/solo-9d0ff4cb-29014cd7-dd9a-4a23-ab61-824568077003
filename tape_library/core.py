@@ -23,6 +23,9 @@ TYPE_LOCATION = "location"
 TYPE_RETIRE = "retire"
 
 STATE_VERSION = 1
+# 段级“判断依据”版本：封存/归并时从段正文提炼的紧凑条码索引，
+# 只记录每个条码在该段内的最大库位/退役 seq，不保存段正文副本。
+BASIS_VERSION = 1
 
 
 class TapeError(Exception):
@@ -31,6 +34,10 @@ class TapeError(Exception):
 
 class MergeWriteError(TapeError):
     """归并写盘 / 提交失败，原段保持不变。"""
+
+
+class EmergencyReadOnlyError(TapeError):
+    """封存段缺失、服务处于应急只读时，任何登记/归并/盘点写操作都被拒绝。"""
 
 
 def _now() -> str:
@@ -60,6 +67,10 @@ class TapeLibrary:
         # 归并期间已写盘但尚未提交清单的新段，防止并发的旧段回收误删。
         self._pending_segments: set[str] = set()
         self._protecting_inv_id: str = ""
+        # 换盘后清单仍在、部分段文件缺失时进入应急只读：只回答查带，拒绝一切写操作。
+        self.emergency: bool = False
+        self.emergency_reason: str = ""
+        self.missing_segments: list[dict[str, Any]] = []
         self._ensure_storage()
         self._state = self._load_or_init_state()
         self._recover()
@@ -131,64 +142,159 @@ class TapeLibrary:
         return state
 
     def _recover(self) -> None:
-        """校验段文件，补齐写入段，重算序号与条目计数。"""
+        """启动恢复：段文件齐全走常规对账；清单引用了缺失段则进入应急只读。"""
         with self.lock:
             segs = list(self._state.get("segments") or [])
             if not segs:
                 segs = []
-            for seg in segs:
-                if not self._segment_path(seg).exists():
-                    raise TapeError(f"清单引用的段文件缺失：{seg.get('file')}")
-            active = [s for s in segs if s.get("status") == "active"]
-            if len(active) > 1:
-                # 只允许一个写入段；保留最后一个，其余封存。
-                for seg in active[:-1]:
-                    seg["status"] = "sealed"
-                    seg["sealed_at"] = seg.get("sealed_at") or _now()
-            if not active:
-                new_seg = self._new_segment_dict("active")
-                self._create_segment_file(new_seg)
-                segs.append(new_seg)
-            elif active[-1] is not segs[-1]:
-                # 写入段必须在末尾
-                seg = active[-1]
-                segs = [s for s in segs if s is not seg] + [seg]
-            self._state["segments"] = segs
+            missing = [seg for seg in segs if not self._segment_path(seg).exists()]
+            if missing:
+                self._activate_emergency_locked(missing, segs)
+                return
+            self._recover_normal_locked(segs)
 
-            max_seq = 0
-            for seg in segs:
-                entries = self._read_segment_entries(seg)
-                seg["entry_count"] = len(entries)
-                for entry in entries:
-                    max_seq = max(max_seq, int(entry.get("seq", 0)))
-            self._state["last_seq"] = max(int(self._state.get("last_seq", 0)), max_seq)
+    def _activate_emergency_locked(
+        self, missing: list[dict[str, Any]], segs: list[dict[str, Any]]
+    ) -> None:
+        """缺段应急：只读解析现存段，在内存重算计数/依据。
 
-            # 为重启前仍在进行中的盘点补齐段保护（启动时若快照段仍存在）。
-            for inv in self._state.get("inventories", []):
-                if inv.get("status") != "open":
+        应急期间不写 state.json、不补建写入段、不建盘点保护链接、不清理文件，
+        保证换盘现场的磁盘状态不被服务改动。
+        """
+        self.emergency = True
+        files = "、".join(str(s.get("file")) for s in missing[:5])
+        more = f" 等 {len(missing)} 个" if len(missing) > 5 else ""
+        self.emergency_reason = (
+            f"目录清单引用的 {len(missing)} 个段文件不在磁盘上（{files}{more}）；"
+            "服务已进入应急只读，仅接受查带操作。"
+        )
+        self.missing_segments = [self._emergency_segment_view(seg) for seg in missing]
+        max_seq = int(self._state.get("last_seq", 0) or 0)
+        for seg in segs:
+            if not self._segment_path(seg).exists():
+                continue
+            entries = self._read_segment_entries(seg)
+            seg["entry_count"] = len(entries)
+            # 依据只在内存中补齐用于本次应急查询；不落盘，避免改动换盘现场的清单。
+            seg["basis"] = self._basis_from_entries(entries)
+            for entry in entries:
+                max_seq = max(max_seq, int(entry.get("seq", 0)))
+        self._state["last_seq"] = max(int(self._state.get("last_seq", 0) or 0), max_seq)
+
+    def _emergency_segment_view(self, seg: dict[str, Any]) -> dict[str, Any]:
+        basis = seg.get("basis")
+        barcodes = basis.get("barcodes") if isinstance(basis, dict) else None
+        return {
+            "id": seg.get("id"),
+            "file": seg.get("file"),
+            "status": seg.get("status"),
+            "created_at": seg.get("created_at"),
+            "sealed_at": seg.get("sealed_at"),
+            "entry_count": int(seg.get("entry_count", 0) or 0),
+            "has_basis": isinstance(barcodes, dict),
+            "basis_version": basis.get("v") if isinstance(basis, dict) else None,
+            "basis_barcode_count": len(barcodes) if isinstance(barcodes, dict) else 0,
+        }
+
+    def emergency_view(self) -> dict[str, Any]:
+        with self.lock:
+            return {
+                "active": self.emergency,
+                "reason": self.emergency_reason,
+                "missing_count": len(self.missing_segments),
+                "missing_segments": [dict(m) for m in self.missing_segments],
+                "segment_count": len(self._segments()),
+                "present_segment_count": sum(
+                    1 for seg in self._segments() if self._segment_path(seg).exists()
+                ),
+                "policy": (
+                    "判断依据是封存/归并时写入 state.json 的紧凑条码索引"
+                    "（每个条码在段内的最大库位/退役 seq），段正文不另存副本。"
+                ),
+                "recovery": "将缺失的原段文件放回 segments/ 后重启服务，即可恢复正常查带与登记。",
+            }
+
+    def _require_writable_locked(self) -> None:
+        if self.emergency:
+            missing_files = "、".join(str(m.get("file")) for m in self.missing_segments[:5])
+            raise EmergencyReadOnlyError(
+                f"应急只读模式：{len(self.missing_segments)} 个段文件缺失"
+                f"（{missing_files}），只允许查带；请放回原段并重启服务后再执行登记。"
+            )
+
+    @staticmethod
+    def _basis_from_entries(entries: Iterable[dict[str, Any]]) -> dict[str, Any]:
+        """从段正文提炼判断依据：条码 → 段内最大库位/退役 seq。
+
+        这是索引而非副本：不含时间、操作员、备注、库位文本与完整历史。
+        """
+        barcodes: dict[str, dict[str, int]] = {}
+        for entry in entries:
+            barcode = entry.get("barcode")
+            if not barcode:
+                continue
+            seq = int(entry.get("seq", 0) or 0)
+            node = barcodes.setdefault(barcode, {})
+            if entry.get("type") == TYPE_RETIRE:
+                node["r"] = max(int(node.get("r", 0)), seq)
+            elif entry.get("type") == TYPE_LOCATION:
+                node["l"] = max(int(node.get("l", 0)), seq)
+        return {"v": BASIS_VERSION, "barcodes": barcodes}
+
+    def _recover_normal_locked(self, segs: list[dict[str, Any]]) -> None:
+        """校验段文件，补齐写入段，重算序号与条目计数。"""
+        active = [s for s in segs if s.get("status") == "active"]
+        if len(active) > 1:
+            # 只允许一个写入段；保留最后一个，其余封存。
+            for seg in active[:-1]:
+                seg["status"] = "sealed"
+                seg["sealed_at"] = seg.get("sealed_at") or _now()
+        if not active:
+            new_seg = self._new_segment_dict("active")
+            self._create_segment_file(new_seg)
+            segs.append(new_seg)
+        elif active[-1] is not segs[-1]:
+            # 写入段必须在末尾
+            seg = active[-1]
+            segs = [s for s in segs if s is not seg] + [seg]
+        self._state["segments"] = segs
+
+        max_seq = 0
+        for seg in segs:
+            entries = self._read_segment_entries(seg)
+            seg["entry_count"] = len(entries)
+            # 依据随段正文对账重建，与封存/归并时写入的依据保持同一口径。
+            seg["basis"] = self._basis_from_entries(entries)
+            for entry in entries:
+                max_seq = max(max_seq, int(entry.get("seq", 0)))
+        self._state["last_seq"] = max(int(self._state.get("last_seq", 0)), max_seq)
+
+        # 为重启前仍在进行中的盘点补齐段保护（启动时若快照段仍存在）。
+        for inv in self._state.get("inventories", []):
+            if inv.get("status") != "open":
+                continue
+            pdir = self._protected_dir(inv["id"])
+            if not pdir.exists():
+                pdir.mkdir(parents=True, exist_ok=True)
+            for seg_id in inv.get("snapshot", {}).get("segment_ids", []):
+                dst = pdir / f"{seg_id}.jsonl"
+                if dst.exists():
                     continue
-                pdir = self._protected_dir(inv["id"])
-                if not pdir.exists():
-                    pdir.mkdir(parents=True, exist_ok=True)
-                for seg_id in inv.get("snapshot", {}).get("segment_ids", []):
-                    dst = pdir / f"{seg_id}.jsonl"
-                    if dst.exists():
-                        continue
-                    src = self.segments_dir / f"{seg_id}.jsonl"
-                    if src.exists():
-                        self._protecting_inv_id = inv["id"]
-                        try:
-                            self._protect_segment_file({"id": seg_id, "file": src.name})
-                        finally:
-                            self._protecting_inv_id = ""
+                src = self.segments_dir / f"{seg_id}.jsonl"
+                if src.exists():
+                    self._protecting_inv_id = inv["id"]
+                    try:
+                        self._protect_segment_file({"id": seg_id, "file": src.name})
+                    finally:
+                        self._protecting_inv_id = ""
 
-            # 清理归并中断留下的临时文件（正式段文件不在清单中时由 GC 处理）
-            for tmp in self.segments_dir.glob("*.tmp"):
-                try:
-                    tmp.unlink()
-                except OSError:
-                    pass
-            self._save_state()
+        # 清理归并中断留下的临时文件（正式段文件不在清单中时由 GC 处理）
+        for tmp in self.segments_dir.glob("*.tmp"):
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+        self._save_state()
 
     def _read_segment_entries(self, seg: dict[str, Any], path: Path | None = None) -> list[dict[str, Any]]:
         path = path or self._segment_path(seg)
@@ -226,6 +332,15 @@ class TapeLibrary:
         entries: list[dict[str, Any]] = []
         for seg in self._state["segments"]:
             entries.extend(self._read_segment_entries(seg))
+        entries.sort(key=lambda e: int(e.get("seq", 0)))
+        return entries
+
+    def _present_entries_locked(self) -> list[dict[str, Any]]:
+        """只读当前磁盘上仍存在的段；缺失段跳过（应急查询用）。"""
+        entries: list[dict[str, Any]] = []
+        for seg in self._state["segments"]:
+            if self._segment_path(seg).exists():
+                entries.extend(self._read_segment_entries(seg))
         entries.sort(key=lambda e: int(e.get("seq", 0)))
         return entries
 
@@ -334,11 +449,15 @@ class TapeLibrary:
     # ------------------------------------------------------------------ 对外查询
     def summary(self) -> dict[str, Any]:
         with self.lock:
-            entries = self._live_entries_locked()
+            entries = self._present_entries_locked() if self.emergency else self._live_entries_locked()
             eff = self._effective(entries)
             segs = self._segments()
+            emergency = self.emergency_view()
             return {
                 "segment_count": len(segs),
+                "present_segment_count": emergency["present_segment_count"],
+                "missing_segment_count": emergency["missing_count"],
+                "emergency_mode": self.emergency,
                 "record_count": len(entries),
                 "placed_count": sum(1 for v in eff.values() if v["status"] == "placed"),
                 "retired_count": sum(1 for v in eff.values() if v["status"] == "retired"),
@@ -346,6 +465,7 @@ class TapeLibrary:
                 "open_inventory_count": sum(1 for i in self._state["inventories"] if i["status"] == "open"),
                 "last_seq": int(self._state.get("last_seq", 0)),
                 "warnings": list(self.warnings),
+                "emergency": emergency,
             }
 
     def list_segments(self) -> list[dict[str, Any]]:
@@ -364,6 +484,11 @@ class TapeLibrary:
                 )
                 view["is_protected"] = seg["id"] in protected
                 path = self._segment_path(seg)
+                view["file_present"] = path.exists()
+                basis = seg.get("basis")
+                basis_barcodes = basis.get("barcodes") if isinstance(basis, dict) else None
+                view["basis_present"] = isinstance(basis_barcodes, dict)
+                view["basis_barcode_count"] = len(basis_barcodes) if isinstance(basis_barcodes, dict) else 0
                 try:
                     view["size_bytes"] = path.stat().st_size
                 except OSError:
@@ -383,6 +508,9 @@ class TapeLibrary:
     def get_tape(self, barcode: str) -> dict[str, Any] | None:
         barcode = _clean_barcode(barcode)
         with self.lock:
+            if self.emergency:
+                # 应急模式下统一走证据裁决，避免 _live_entries 直接撞上缺失段文件。
+                return self._emergency_lookup_locked(barcode)
             entries = self._live_entries_locked()
             eff = self._effective(entries)
             status = eff.get(barcode)
@@ -393,11 +521,265 @@ class TapeLibrary:
             status["history"] = history
             return status
 
+    def lookup_tape(self, barcode: str) -> dict[str, Any] | None:
+        """查带统一入口：正常模式返回完整解析；应急模式返回带置信度的判断结果。"""
+        barcode = _clean_barcode(barcode)
+        with self.lock:
+            if self.emergency:
+                return self._emergency_lookup_locked(barcode)
+            tape = self.get_tape(barcode)
+            if tape is not None:
+                tape["mode"] = "normal"
+            return tape
+
+    def _emergency_lookup_locked(self, barcode: str) -> dict[str, Any]:
+        """缺段应急查带：以现存段正文 + 缺失段判断依据做证据裁决。
+
+        裁决口径（与值班规程一致）：
+        1. 现存段有该带退役记录 → confirmed_retired（退役终态，缺失段不能推翻）；
+        2. 现存段有库位记录，且能借缺失段依据排除“缺失段有退役记录”或
+           “缺失段有更晚库位 seq” → confirmed_location（显示现存段库位）；
+        3. 现存段无此条码，且所有缺失段都有完整依据、依据中也无此条码
+           → confirmed_unregistered；
+        4. 其余情况（缺依据 / 依据显示条码在缺失段中 / 存在无法排除的相反记录）
+           一律 pending（待确认）。
+        """
+        present_segs = [s for s in self._segments() if self._segment_path(s).exists()]
+        missing_segs = [s for s in self._segments() if not self._segment_path(s).exists()]
+
+        entries: list[dict[str, Any]] = []
+        history: list[dict[str, Any]] = []
+        seq_source: dict[int, dict[str, str]] = {}
+        for seg in present_segs:
+            seg_entries = self._read_segment_entries(seg)
+            entries.extend(seg_entries)
+            for entry in seg_entries:
+                seq_source[int(entry.get("seq", 0))] = {
+                    "segment_id": seg["id"],
+                    "segment_file": seg["file"],
+                }
+                if entry.get("barcode") == barcode:
+                    hit = dict(entry)
+                    hit["segment_id"] = seg["id"]
+                    hit["segment_file"] = seg["file"]
+                    history.append(hit)
+        entries.sort(key=lambda e: int(e.get("seq", 0)))
+        history.sort(key=lambda e: int(e.get("seq", 0)))
+        eff = self._effective(entries)
+        view = eff.get(barcode)
+
+        missing_info: list[dict[str, Any]] = []
+        for seg in missing_segs:
+            basis = seg.get("basis")
+            barcodes = basis.get("barcodes") if isinstance(basis, dict) else None
+            node = barcodes.get(barcode) if isinstance(barcodes, dict) else None
+            missing_info.append(
+                {
+                    "id": seg["id"],
+                    "file": seg.get("file"),
+                    "status": seg.get("status"),
+                    "entry_count": int(seg.get("entry_count", 0) or 0),
+                    "sealed_at": seg.get("sealed_at"),
+                    "has_basis": isinstance(barcodes, dict),
+                    "basis_barcode_count": len(barcodes) if isinstance(barcodes, dict) else 0,
+                    "hit": node if isinstance(node, dict) else None,
+                }
+            )
+        missing_without_basis = [m for m in missing_info if not m["has_basis"]]
+        basis_hits = [m for m in missing_info if m["hit"] is not None]
+
+        result: dict[str, Any] = {
+            "barcode": barcode,
+            "mode": "emergency",
+            "verdict": "pending",
+            "status": "pending",
+            "verdict_label": "待确认",
+            "confidence": "pending",
+            "shelf": None,
+            "surviving_shelf": None,
+            "seq": None,
+            "ts": None,
+            "source_segment": None,
+            "retire": None,
+            "history": history,
+            "reasons": [],
+            "clues": [],
+            "missing_segments": missing_info,
+            "present_segment_count": len(present_segs),
+            "next_action": "请将缺失的原段文件放回 segments/ 并重启服务，再重新查带复核。",
+        }
+        reasons = result["reasons"]
+        clues = result["clues"]
+
+        def src_of(seq: int) -> dict[str, str] | None:
+            src = seq_source.get(int(seq))
+            return dict(src) if src else None
+
+        if view is not None and view["status"] == "retired":
+            # 规则 1：现存段正文里读得到退役记录，直接确认退役。
+            retired_event = view["event"]
+            rseq = int(retired_event["seq"])
+            result.update(
+                verdict="confirmed_retired",
+                status="retired",
+                verdict_label="已确认退役",
+                confidence="confirmed",
+                seq=rseq,
+                ts=retired_event.get("ts"),
+                source_segment=src_of(rseq),
+                retire={
+                    "seq": rseq,
+                    "ts": retired_event.get("ts"),
+                    "operator": retired_event.get("operator"),
+                    "note": retired_event.get("note"),
+                    "source_segment": src_of(rseq),
+                },
+            )
+            src = src_of(rseq) or {}
+            reasons.append(
+                f"现存段 {src.get('segment_file', '?')} 中可读得该条码的退役记录"
+                f"（seq {rseq}，{retired_event.get('ts') or '时间未知'}，"
+                f"操作员 {retired_event.get('operator') or '值班员'}），按规程确认退役。"
+            )
+            if missing_info:
+                reasons.append(
+                    f"另有 {len(missing_info)} 个缺失段；退役为终态，缺失段中的任何记录都不能撤销该退役结论。"
+                )
+            for m in basis_hits:
+                hit = m["hit"] or {}
+                if hit.get("r"):
+                    clues.append(
+                        f"缺失段 {m['file']} 的依据亦含该条码退役索引（seq {hit['r']}），与现存退役记录一致或不冲突。"
+                    )
+            return result
+
+        if view is not None and view["status"] == "placed":
+            # 规则 2：以现存段最新库位为候选，用缺失段依据做排除。
+            loc_event = view["event"]
+            lseq = int(loc_event["seq"])
+            shelf = loc_event.get("shelf")
+            source = src_of(lseq)
+            result["surviving_shelf"] = shelf
+            blockers_retire: list[tuple[dict[str, Any], int]] = []
+            blockers_newer_loc: list[tuple[dict[str, Any], int]] = []
+            for m in missing_info:
+                hit = m["hit"]
+                if not hit:
+                    continue
+                if hit.get("r"):
+                    blockers_retire.append((m, int(hit["r"])))
+                if hit.get("l") and int(hit["l"]) > lseq:
+                    blockers_newer_loc.append((m, int(hit["l"])))
+
+            if missing_without_basis or blockers_retire or blockers_newer_loc:
+                result["verdict"] = "pending"
+                result["status"] = "pending"
+                result["verdict_label"] = "待确认"
+                result["confidence"] = "pending"
+                reasons.append(
+                    f"现存段中该条码的最新库位记录为 {shelf}（seq {lseq}，"
+                    f"来源 {source.get('segment_file', '?') if source else '?'}），但缺失段带来了无法排除的风险。"
+                )
+                for m in missing_without_basis:
+                    reasons.append(
+                        f"缺失段 {m['file']} 没有留下判断依据，无法排除其中存在该条码的退役记录"
+                        f"或 seq 晚于 {lseq} 的库位登记。"
+                    )
+                for m, r in blockers_retire:
+                    reasons.append(
+                        f"缺失段 {m['file']} 的封存/归并依据显示该条码存在退役索引（seq {r}）；"
+                        "段正文已缺失，无法核验退役记录，不能确认当前库位。"
+                    )
+                    clues.append(f"线索：{m['file']} 依据 → 退役 seq {r}（正文缺失，未另存副本）。")
+                for m, l in blockers_newer_loc:
+                    reasons.append(
+                        f"缺失段 {m['file']} 的依据显示该条码有更晚的库位登记（seq {l} > {lseq}），"
+                        f"现存库位 {shelf} 可能已被覆盖。"
+                    )
+                    clues.append(f"线索：{m['file']} 依据 → 库位 seq {l}（晚于现存 seq {lseq}）。")
+                return result
+
+            result.update(
+                verdict="confirmed_location",
+                status="placed",
+                verdict_label="已确认在架",
+                confidence="confirmed",
+                shelf=shelf,
+                seq=lseq,
+                ts=loc_event.get("ts"),
+                source_segment=source,
+            )
+            reasons.append(
+                f"现存段 {source.get('segment_file', '?') if source else '?'} 的最新库位记录为 "
+                f"{shelf}（seq {lseq}，{loc_event.get('ts') or '时间未知'}）。"
+            )
+            if missing_info:
+                reasons.append(
+                    f"全部 {len(missing_info)} 个缺失段均留有完整判断依据，依据条码索引中没有该条码的退役记录，"
+                    f"也没有 seq 大于 {lseq} 的库位登记，故排除缺失段风险，确认库位 {shelf}。"
+                )
+            else:
+                reasons.append("没有缺失段，库位按全目录解析确认。")
+            return result
+
+        # 现存段完全没有该条码。
+        if not missing_info:
+            # 理论上应急模式至少有一个缺失段；防御性处理：无缺失即按正常未登记。
+            result.update(
+                verdict="confirmed_unregistered",
+                status="unregistered",
+                verdict_label="未登记",
+                confidence="confirmed",
+            )
+            reasons.append("所有段文件均在磁盘上，全目录无该条码记录，确认未登记。")
+            return result
+
+        if not missing_without_basis and not basis_hits:
+            # 规则 3：所有缺失段依据完整且都不含此条码 → 可确认缺失段也没有。
+            result.update(
+                verdict="confirmed_unregistered",
+                status="unregistered",
+                verdict_label="已确认未登记",
+                confidence="confirmed",
+            )
+            reasons.append(
+                f"全部 {len(present_segs)} 个现存段中没有该条码记录；"
+                f"{len(missing_info)} 个缺失段的判断依据均完整，其条码索引中也没有 {barcode}，"
+                "可确认现存段与缺失段都没有该条码，即未登记。"
+            )
+            return result
+
+        # 规则 4：依据不足或依据显示条码曾在缺失段中 → 待确认。
+        result["verdict"] = "pending"
+        result["status"] = "pending"
+        result["verdict_label"] = "待确认"
+        result["confidence"] = "pending"
+        reasons.append("现存段中没有该条码的任何记录。")
+        for m in basis_hits:
+            hit = m["hit"] or {}
+            parts = []
+            if hit.get("l"):
+                parts.append(f"库位 seq {hit['l']}")
+            if hit.get("r"):
+                parts.append(f"退役 seq {hit['r']}")
+            reasons.append(
+                f"缺失段 {m['file']} 的判断依据包含该条码（{'、'.join(parts) or '有条码索引'}），"
+                "但段正文缺失且不另存副本，无法解析当前库位或退役状态。"
+            )
+            clues.append(f"线索：{m['file']} 依据 → {'、'.join(parts)}。")
+        for m in missing_without_basis:
+            reasons.append(
+                f"缺失段 {m['file']} 没有留下判断依据，不能确认其中是否存在该条码登记；"
+                "按应急规程，除现存段可确认退役的条码外一律标为待确认。"
+            )
+        return result
+
     def place(self, barcode: str, shelf: str, operator: str = "") -> dict[str, Any]:
         barcode = _clean_barcode(barcode)
         shelf = _clean_text(shelf, "库位", 80)
         operator = _clean_optional(operator, 80)
         with self.lock:
+            self._require_writable_locked()
             eff = self._effective(self._live_entries_locked())
             current = eff.get(barcode)
             if current and current["status"] == "retired":
@@ -417,6 +799,7 @@ class TapeLibrary:
         operator = _clean_optional(operator, 80)
         note = _clean_optional(note, 240, required=False)
         with self.lock:
+            self._require_writable_locked()
             eff = self._effective(self._live_entries_locked())
             current = eff.get(barcode)
             if current is None:
@@ -434,6 +817,7 @@ class TapeLibrary:
             return entry
 
     def _append_locked(self, payload: dict[str, Any]) -> dict[str, Any]:
+        self._require_writable_locked()
         active = self._active()
         if self.segment_max_entries and int(active.get("entry_count", 0)) >= int(self.segment_max_entries):
             self._seal_active_locked()
@@ -459,6 +843,10 @@ class TapeLibrary:
     # ------------------------------------------------------------------ 段封存 / 归并
     def _seal_active_locked(self) -> dict[str, Any]:
         active = self._active()
+        active_entries = self._read_segment_entries(active)
+        active["entry_count"] = len(active_entries)
+        # 判断依据随封存结果一起写入清单：后续段文件丢失时仍可用于应急排除。
+        active["basis"] = self._basis_from_entries(active_entries)
         active["status"] = "sealed"
         active["sealed_at"] = _now()
         new_seg = self._new_segment_dict("active")
@@ -469,6 +857,7 @@ class TapeLibrary:
 
     def seal_active(self) -> dict[str, Any]:
         with self.lock:
+            self._require_writable_locked()
             if int(self._active().get("entry_count", 0)) == 0:
                 raise TapeError("当前写入段为空，无需封存。")
             return self._seal_active_locked()
@@ -520,6 +909,7 @@ class TapeLibrary:
     ) -> dict[str, Any]:
         """归并相邻两段。写盘失败时原段与期间的登记都保持不变。"""
         with self.lock:
+            self._require_writable_locked()
             segs = self._segments()
             live_ids = [seg["id"] for seg in segs]
             if left_id not in live_ids or right_id not in live_ids:
@@ -556,6 +946,8 @@ class TapeLibrary:
                 "created_at": _now(),
                 "sealed_at": _now(),
                 "entry_count": len(kept),
+                # 判断依据随归并结果生效：只覆盖归并后保留的条目，不复制段正文。
+                "basis": self._basis_from_entries(kept),
             }
 
         self._pending_segments.add(new_id)
@@ -669,6 +1061,7 @@ class TapeLibrary:
 
     def collect_garbage(self) -> list[str]:
         with self.lock:
+            self._require_writable_locked()
             return self._gc_locked()
 
     # ------------------------------------------------------------------ 盘点
@@ -684,6 +1077,7 @@ class TapeLibrary:
         """只记录段引用与 seq 栅栏，不复制目录。"""
         operator = _clean_optional(operator, 80)
         with self.lock:
+            self._require_writable_locked()
             if int(self._active().get("entry_count", 0)) > 0:
                 self._seal_active_locked()
             sealed_ids = [seg["id"] for seg in self._segments() if seg["status"] == "sealed"]
@@ -772,6 +1166,7 @@ class TapeLibrary:
         operator = _clean_optional(operator, 80)
         note = _clean_optional(note, 240)
         with self.lock:
+            self._require_writable_locked()
             inv = self.get_inventory(inv_id)
             if inv["status"] != "open":
                 raise TapeError("盘点已结束，不能继续登记扫描。")
@@ -889,6 +1284,7 @@ class TapeLibrary:
 
     def close_inventory(self, inv_id: str) -> dict[str, Any]:
         with self.lock:
+            self._require_writable_locked()
             inv = None
             for candidate in self._state["inventories"]:
                 if candidate["id"] == inv_id:
